@@ -1,0 +1,230 @@
+esphome:
+  name: lelit-marax
+  friendly_name: Lelit MaraX
+
+# Seeed XIAO ESP32-C3 board configuration
+esp32:
+  board: seeed_xiao_esp32c3
+  framework:
+    type: arduino
+
+# WiFi configuration - USER MUST CONFIGURE
+wifi:
+  ssid: !secret wifi_ssid
+  password: !secret wifi_password
+  
+  # Enable fallback hotspot if WiFi fails
+  ap:
+    ssid: "Lelit MaraX Fallback"
+    password: "lelit12345678"
+
+# MQTT configuration - USER MUST CONFIGURE
+mqtt:
+  broker: !secret mqtt_broker
+  port: 1883
+  
+  # Enable Home Assistant discovery
+  discovery: false
+  
+  # Device information
+  client_id: lelit-marax-client
+
+# UART configuration for serial communication with Lelit MaraX
+# XIAO-ESP32-C3: RX=GPIO20 (D7) - receiving only, signal inverted
+uart:
+  - id: lelit_uart
+    rx_pin:
+      number: GPIO20
+      inverted: true
+    baud_rate: 9600
+    data_bits: 8
+    parity: NONE
+    stop_bits: 1
+
+# Logger configuration for debugging
+logger:
+  level: DEBUG
+  logs:
+    sensor: INFO
+    uart: DEBUG
+
+# Global variable to track last data reception time
+globals:
+  - id: last_data_received
+    type: unsigned long
+    restore_value: no
+    initial_value: '0'
+
+# Sensor definitions
+
+# Text sensors for mode, version, and raw serial data
+text_sensor:
+  - platform: template
+    name: "Lelit Priority Mode"
+    id: lelit_mode
+    icon: "mdi:coffee-maker"
+    
+  - platform: template
+    name: "Lelit Software Version"
+    id: lelit_version
+    icon: "mdi:code-tags"
+ 
+  - platform: template
+    name: "Lelit Raw Data"
+    id: raw_serial_data
+    internal: true
+    update_interval: 100ms
+    lambda: |-
+      // Read a line from UART
+      static std::string buffer;
+      uint8_t byte;
+      
+      while (id(lelit_uart).available()) {
+        if (id(lelit_uart).read_byte(&byte)) {
+          if (byte == '\n' || byte == '\r') {
+            // We have a complete line, now parse it
+            if (buffer.length() > 0) {
+              // Publish the raw line
+              id(raw_serial_data).publish_state(buffer.c_str());
+              
+              // Only parse if we have comma-separated values
+              if (buffer.find(',') != std::string::npos) {
+                // Split by comma
+                std::vector<std::string> parts;
+                size_t pos = 0;
+                std::string delimiter = ",";
+                std::string token;
+                std::string data_copy = buffer;
+                
+                while ((pos = data_copy.find(delimiter)) != std::string::npos) {
+                  token = data_copy.substr(0, pos);
+                  parts.push_back(token);
+                  data_copy.erase(0, pos + delimiter.length());
+                }
+                if (data_copy.length() > 0) {
+                  parts.push_back(data_copy);
+                }
+                
+                // Parse each field
+                if (parts.size() >= 6) {
+                  // Field 0: Mode and version (e.g., "C1.19" or "V1.19")
+                  if (parts[0].length() > 0) {
+                    char mode = parts[0][0];
+                    std::string version = parts[0].substr(1);
+                    
+                    if (mode == 'C') {
+                      id(lelit_mode).publish_state("Coffee");
+                    } else if (mode == 'V') {
+                      id(lelit_mode).publish_state("Vapour");
+                    } else {
+                      id(lelit_mode).publish_state("Unknown");
+                    }
+                    id(lelit_version).publish_state(version);
+                  }
+                  
+                  // Field 1: Steam temperature
+                  if (parts[1].length() > 0) {
+                    float temp = std::stof(parts[1]);
+                    id(steam_temp).publish_state(temp);
+                  }
+                  
+                  // Field 2: Target steam temperature
+                  if (parts[2].length() > 0) {
+                    float temp = std::stof(parts[2]);
+                    id(target_steam_temp).publish_state(temp);
+                  }
+                  
+                  // Field 3: Heat exchanger temperature
+                  if (parts[3].length() > 0) {
+                    float temp = std::stof(parts[3]);
+                    id(hx_temp).publish_state(temp);
+                  }
+                  
+                  // Field 4: Heating boost countdown
+                  if (parts[4].length() > 0) {
+                    int boost = std::stoi(parts[4]);
+                    id(heating_boost).publish_state(boost);
+                  }
+                  
+                  // Field 5: Heating element state (0=off, 1=on)
+                  if (parts[5].length() > 0) {
+                    int state = std::stoi(parts[5]);
+                    id(heating_element_state).publish_state(state == 1);
+                  }
+                  
+                  // Update last data received timestamp
+                  id(last_data_received) = millis();
+                }
+              }
+              buffer.clear();
+            }
+          } else {
+            buffer += byte;
+          }
+        }
+      }
+      return {};
+
+# Binary sensor for heating element state
+binary_sensor:
+  - platform: template
+    name: "Heating Element"
+    id: heating_element
+    lambda: 'return id(heating_element_state).state;'
+    
+  - platform: template
+    name: "Heating Element State"
+    id: heating_element_state
+    internal: true
+
+# Temperature sensors
+sensor:
+  - platform: template
+    name: "Steam Temperature"
+    id: steam_temp
+    unit_of_measurement: "°C"
+    accuracy_decimals: 0
+    device_class: temperature
+    
+  - platform: template
+    name: "Target Steam Temperature"
+    id: target_steam_temp
+    unit_of_measurement: "°C"
+    accuracy_decimals: 0
+    device_class: temperature
+    
+  - platform: template
+    name: "Heat Exchanger Temperature"
+    id: hx_temp
+    unit_of_measurement: "°C"
+    accuracy_decimals: 0
+    device_class: temperature
+    
+  - platform: template
+    name: "Heating Boost Countdown"
+    id: heating_boost
+    unit_of_measurement: "s"
+    accuracy_decimals: 0
+    icon: "mdi:timer"
+
+# Interval to check for data timeout and set sensors unavailable
+interval:
+  - interval: 10s
+    then:
+      - lambda: |-
+          if (millis() - id(last_data_received) > 30000) {
+            // No data received in last 30 seconds, set all sensors to unavailable
+            id(steam_temp).publish_state(NAN);
+            id(target_steam_temp).publish_state(NAN);
+            id(hx_temp).publish_state(NAN);
+            id(heating_boost).publish_state(NAN);
+            id(heating_element).publish_state(false);
+          }
+
+# OTA updates configuration
+ota:
+  - platform: esphome
+
+# API for Home Assistant
+api:
+
